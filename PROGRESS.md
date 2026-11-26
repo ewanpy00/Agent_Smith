@@ -2,22 +2,24 @@
 
 Stage tracker for the project. Legend: ✅ done · 🟡 partial · ⬜ not started
 
-Current state: a complete skeleton (signatures + docstrings referencing the subject
-sections), working Pydantic models, and a few smoke tests. All logic is still
-`raise NotImplementedError`.
+Current state: sandbox, MCP (client + both servers), LLM layer and the whole MBPP agent
+are implemented and covered by tests (89 passing). The MBPP pipeline runs end to end
+against a local fake provider; a run with a real model and the moulinette is still to do.
+Remaining stubs: the SWE-bench agent CLI (Docker plumbing).
 
 ---
 
 ## Overall stage
 
-**Stages 1–2 of 5 done.** Next up: the LLM layer and MBPP end-to-end, then the
-SWE-bench agent (Docker), then the benchmark and the write-ups.
+**Stages 1–2 of 5 done, stage 3 code-complete.** Next up: validate MBPP with a real model
+(`moulinette_eval validate mbpp`, target 4/5), then the SWE-bench agent (Docker), then the
+benchmark and the write-ups.
 
 | # | Stage | Status |
 |---|-------|--------|
 | 1 | Skeleton: models, config, limits, package layout | ✅ |
 | 2 | Sandbox + MCP + CLI (`uv run sandbox`) | ✅ |
-| 3 | MBPP agent end-to-end (passes the moulinette) | ⬜ |
+| 3 | MBPP agent end-to-end (passes the moulinette) | 🟡 code + tests done, real-model/moulinette run pending |
 | 4 | SWE-bench agent end-to-end (Docker + tools) | ⬜ |
 | 5 | Model benchmark, README, final polish | ⬜ |
 
@@ -32,6 +34,7 @@ SWE-bench agent (Docker), then the benchmark and the write-ups.
 | `models.py` | `MBPPTaskInput`, `SWEBenchTaskInput`, `StepMetrics`, `SolutionOutput`, `SandboxConfig` | ✅ |
 | `agent_smith/config.py` | loads `sandbox_template.json` into the model | ✅ |
 | `agent_smith/agent/limits.py` | MBPP / SWE-bench limits from the subject | ✅ |
+| `agent_smith/config.py` (`load_env_file`) | `.env` loader, stdlib only; real environment variables win | ✅ |
 | `tests/test_models.py` | smoke tests for models and limits | ✅ |
 
 ### Sandbox (stage 2 — most important, it has its own exam script)
@@ -64,18 +67,21 @@ The system is tested against an **unknown** MCP server — nothing about tools m
 
 | Module | What it does | Status |
 |--------|--------------|--------|
-| `extraction/extractor.py` | parse the LLM response: ```python block, XML, Hermes JSON, ReAct → Python calls | ⬜ |
-| `prompts/system.py` | system prompt: role, Thought/Code/Observation slots, manual, examples | ⬜ |
-| `agent/loop.py` | Thought → Code → Observation loop, stop conditions, explicit feedback on every failure | ⬜ |
-| `agent/metrics.py` | collect `StepMetrics`, build `SolutionOutput` | ⬜ |
+| `extraction/extractor.py` | parse the LLM response: ```python block, XML, Hermes JSON, ReAct → Python calls; every repair is reported back to the LLM | ✅ |
+| `prompts/system.py` | system prompt: role, Thought/Code/Observation slots, MBPP section with a fail→fix example, generated manual (~950 tokens with the task) | ✅ (MBPP; SWE-bench section in stage 4) |
+| `agent/loop.py` | Thought → Code → Observation loop; limits enforced *before* they are hit (iterations, output via `max_tokens`, input via calibrated estimate, time via per-call timeouts); explicit feedback on every failure | ✅ |
+| `agent/metrics.py` | collect `StepMetrics`, build `SolutionOutput` (failed LLM calls still counted in `total_requests`) | ✅ |
+| `tests/test_extractor.py`, `tests/test_agent_loop.py` | every format; loop flow, feedback, limits and metrics with a scripted LLM and the real sandbox | ✅ |
 
 ### LLM layer
 
 | Module | What it does | Status |
 |--------|--------------|--------|
-| `llm/base.py` | `LLMClient` / `LLMResponse` interface | ✅ (contract only) |
-| `llm/key_pool.py` | several keys per provider, rotation on 429 / quota exhaustion | ⬜ |
-| `llm/openai_compatible.py` | `/chat/completions` client, retries, stop sequences, token accounting | ⬜ |
+| `llm/base.py` | `LLMClient` / `LLMResponse` interface; per-call `max_tokens` and `timeout` | ✅ |
+| `llm/key_pool.py` | several keys per provider, rotation on 429 / quota exhaustion | ✅ |
+| `llm/openai_compatible.py` | `/chat/completions` client, retries, stop sequences, token accounting, time budget per call | ✅ |
+| `llm/providers.py` | `--provider-url` → env var with its keys (`OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, …, fallback `LLM_API_KEY`) | ✅ |
+| `tests/test_llm.py` | key pool, client against a local HTTP server | ✅ |
 
 Keys come from the environment only (`OPENROUTER_API_KEY=key1,key2`); a hardcoded key fails the review.
 
@@ -83,9 +89,11 @@ Keys come from the environment only (`OPENROUTER_API_KEY=key1,key2`); a hardcode
 
 | Module | What it does | Status |
 |--------|--------------|--------|
-| `agent_mbpp/__main__.py` | args are parsed, pipeline wiring is missing | 🟡 |
+| `agent_mbpp/agent.py` | MBPP glue: MCP server → manual → sandbox (`test_list` predefined) → loop; rejects a `final_answer` that is not the required function | ✅ |
+| `agent_mbpp/__main__.py` | CLI; always writes a valid `solution.json` (bad task, no key, LLM outage, SIGTERM), atomically | ✅ |
+| `tests/test_agent_mbpp.py` | helpers, keys, `.env`, and the CLI end to end against a fake OpenAI-compatible provider (incl. SIGTERM) | ✅ |
 | `agent_swebench/__main__.py` | same, plus image pull, container, guaranteed cleanup on SIGTERM | 🟡 |
-| `pyproject.toml` | `sandbox` script and build backend added; still no dependencies (mcp, http client, dotenv, docker) | 🟡 |
+| `pyproject.toml` | `sandbox` script, build backend, `mcp` dependency (HTTP and `.env` are stdlib); docker still to add | 🟡 |
 
 ### Documents and reports
 
