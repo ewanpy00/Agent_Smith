@@ -131,16 +131,21 @@ class Sandbox:
 
     # -- execution ---------------------------------------------------------
 
-    def execute(self, code: str, *, echo_last_expr: bool = False) -> ExecutionResult:
+    def execute(self, code: str, *, echo_last_expr: bool = False,
+                timeout: Optional[float] = None) -> ExecutionResult:
         """Run `code` in the persistent namespace.
 
         echo_last_expr: print the value of a trailing expression (REPL behaviour).
+        timeout: tighter limit for this call only (the agent passes the time it has
+        left); the configured max_execution_time_seconds is never exceeded.
         """
         if self._proc is None or not self._proc.is_alive():
             self._kill()
             self._start()
 
-        limit = self._config.max_execution_time_seconds
+        limit: float = self._config.max_execution_time_seconds
+        if timeout is not None:
+            limit = max(min(limit, timeout), 0.0)
         deadline = time.monotonic() + limit
         next_mem_check = time.monotonic() + MEMORY_POLL_INTERVAL
         chunks: List[str] = []
@@ -159,7 +164,7 @@ class Sandbox:
                     self._kill()
                     return ExecutionResult(
                         output=partial(), timed_out=True, truncated=truncated,
-                        error=f"Execution timed out after {limit}s. The output above is partial. "
+                        error=f"Execution timed out after {limit:g}s. The output above is partial. "
                               "The sandbox was restarted: all variables were lost.",
                     )
                 if now >= next_mem_check:

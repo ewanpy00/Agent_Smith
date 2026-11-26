@@ -1,6 +1,7 @@
 """Sandbox manual: what the LLM reads to learn which tools exist and how to call them."""
 from __future__ import annotations
 
+import inspect
 from typing import Any, Dict, List
 
 _PRELUDE = """\
@@ -53,7 +54,7 @@ def _describe_tool(tool: Dict[str, Any]) -> str:
         params.append(text)
     lines = [f"### {tool['name']}({', '.join(params)})"]
     if tool.get("description"):
-        lines.append(tool["description"].strip())
+        lines.append(inspect.cleandoc(tool["description"]))
     if props:
         lines.append("Parameters:")
         for name, spec in props.items():

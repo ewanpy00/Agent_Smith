@@ -19,11 +19,12 @@ def _tail(text: str) -> str:
 
 
 def run_tests(code: str, test_list: list[str]) -> str:
-    """Run `code` against the given test assertions.
+    """Run `code`, then each statement of `test_list` (assertions) after it, in a fresh process.
 
-    Returns a JSON string: {"success": bool, "output": str}, where success
-    means all assertions passed. Tools must work independently of the agent loop.
+    Returns a JSON string {"success": bool, "output": str}: success is true only if the code
+    loads and every assertion passes; output names each failing assertion with its error.
     """
+    # Works on its own, outside the agent loop (subject IV.2): plain function, no shared state.
     # Each assertion runs separately so the report names every failing one, not only the first.
     runner = (
         "import json, sys, traceback\n"
