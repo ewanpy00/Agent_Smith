@@ -188,3 +188,31 @@ def test_all_keys_dead_raises_llm_error(serve):
     client, _ = _client(server)
     with pytest.raises(LLMError, match="exhausted"):
         client.complete([{"role": "user", "content": "x"}])
+
+
+def test_per_call_max_tokens_overrides_default(serve):
+    server = serve([_ok(), _ok()])
+    client, _ = _client(server, max_tokens=100)
+    client.complete([{"role": "user", "content": "x"}])
+    client.complete([{"role": "user", "content": "x"}], max_tokens=7)
+    assert [r["body"]["max_tokens"] for r in server.requests] == [100, 7]
+
+
+def test_time_budget_stops_retries(serve):
+    server = serve([(500, {}, {})] * 3)
+    client, sleeps = _client(server, backoff_base=5.0)
+    with pytest.raises(LLMError, match="Time budget") as info:
+        client.complete([{"role": "user", "content": "x"}], timeout=1.0)
+    assert len(server.requests) == 1 and sleeps == []  # a 5 s back-off would overrun 1 s
+    assert info.value.attempts == 1
+
+
+def test_llm_error_counts_attempts(serve):
+    server = serve([(400, {"error": "bad"}, {}), (500, {}, {}), (500, {}, {})])
+    client, _ = _client(server, max_retries=1)
+    with pytest.raises(LLMError) as info:
+        client.complete([{"role": "user", "content": "x"}])
+    assert info.value.attempts == 1
+    with pytest.raises(LLMError) as info:
+        client.complete([{"role": "user", "content": "x"}])
+    assert info.value.attempts == 2

@@ -60,6 +60,8 @@ class OpenAICompatibleClient(LLMClient):
         self,
         messages: List[Dict[str, str]],
         stop: Optional[List[str]] = None,
+        max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> LLMResponse:
         body: Dict[str, Any] = {
             "model": self.model_name,
@@ -68,45 +70,64 @@ class OpenAICompatibleClient(LLMClient):
         }
         if stop:
             body["stop"] = stop
-        if self._max_tokens is not None:
-            body["max_tokens"] = self._max_tokens
+        limit = max_tokens if max_tokens is not None else self._max_tokens
+        if limit is not None:
+            body["max_tokens"] = limit
         payload = json.dumps(body).encode()
+        deadline = None if timeout is None else time.monotonic() + timeout
 
         retries = 0
         last_error = "no attempt made"
         while True:
             try:
-                key = self._next_key_waiting()
+                key = self._next_key_waiting(deadline)
             except AllKeysExhausted as exc:
-                raise LLMError(f"{exc} (last error: {last_error})") from exc
+                raise LLMError(f"{exc} (last error: {last_error})", attempts=retries) from exc
+            remaining = self._remaining(deadline)
+            if remaining <= 0:
+                raise LLMError(f"Time budget for the LLM call is spent (last error: {last_error})",
+                               attempts=retries)
 
             started = time.monotonic()
             try:
-                data = self._post(payload, key)
+                data = self._post(payload, key, min(self._timeout, remaining))
                 return self._parse(data, (time.monotonic() - started) * 1000, retries, messages)
             except _Retryable as exc:
                 last_error = str(exc)
                 rotated = getattr(exc, "rotated", False)
+            except LLMError as exc:  # permanent failure: still report the requests it took
+                exc.attempts = retries + 1
+                raise
             retries += 1
             if retries > self._max_retries:
-                raise LLMError(f"LLM request failed after {retries} attempts: {last_error}")
+                raise LLMError(f"LLM request failed after {retries} attempts: {last_error}", attempts=retries)
             # backoff only for failures that did not already rotate the key
             if not rotated:
-                self._sleep(min(self._backoff_base * 2 ** (retries - 1), MAX_BACKOFF))
+                pause = min(self._backoff_base * 2 ** (retries - 1), MAX_BACKOFF)
+                if pause >= self._remaining(deadline):
+                    raise LLMError(f"Time budget for the LLM call is spent (last error: {last_error})",
+                                   attempts=retries)
+                self._sleep(pause)
 
     # -- internals ---------------------------------------------------------
 
-    def _next_key_waiting(self) -> str:
+    @staticmethod
+    def _remaining(deadline: Optional[float]) -> float:
+        return float("inf") if deadline is None else deadline - time.monotonic()
+
+    def _next_key_waiting(self, deadline: Optional[float] = None) -> str:
         """Next key; if all are only cooling down, wait for the soonest one (bounded)."""
         try:
             return self._keys.next_key()
         except AllKeysExhausted as exc:
             if exc.wait_seconds is None or exc.wait_seconds > MAX_KEY_WAIT:
                 raise
+            if exc.wait_seconds >= self._remaining(deadline):
+                raise
             self._sleep(exc.wait_seconds + 0.05)
             return self._keys.next_key()
 
-    def _post(self, payload: bytes, key: str) -> Dict[str, Any]:
+    def _post(self, payload: bytes, key: str, timeout: float) -> Dict[str, Any]:
         request = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=payload,
@@ -118,7 +139,7 @@ class OpenAICompatibleClient(LLMClient):
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             self._handle_http_error(exc.code, exc.headers.get("Retry-After"), self._read_error(exc), key)
