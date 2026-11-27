@@ -77,8 +77,37 @@ if report["success"]:
     final_answer(solution)
 ```{END_CODE}"""
 
+_SWEBENCH = f"""\
+## Task type: SWE-bench (fix an issue in a real repository)
+The repository is checked out at /testbed inside a container; the tools work there and \
+relative paths start from /testbed. Every tool returns a string: print it, or print the part \
+you need (`print(out[:3000])`, `print(out.count("\\n"))`). Combine several tool calls in one step.
+
+Work in this order:
+1. Locate: search_code / search_function_or_class_definition_in_code, then read_file with a \
+line range around the hits. Understand the code path before you change it.
+2. Reproduce: run a short script with run_command("python -c '...'") (the project's Python \
+env is active). Put longer scripts in /tmp/agent with edit_file("/tmp/agent/repro.py", "", code), \
+never inside /testbed.
+3. Fix: the smallest change in the library code with edit_file, keeping the project's style. \
+Do not edit the existing tests. If edit_file reports an error, re-read the lines and retry.
+4. Verify: rerun the reproduction, then run_tests() (the task's tests; can take minutes). \
+Read the test summary: the exit code alone does not say whether the tests passed.
+5. Submit: final_answer(get_patch()). Check first that print(get_patch()) shows only your fix.
+
+## Example step
+Thought: The issue is about `Matrix.col_insert`. I find its definition and read it.
+Code:
+```python
+out = search_function_or_class_definition_in_code("col_insert")
+print(out)
+path, line = out.splitlines()[0].split(" ")[0].rsplit(":", 1)
+print(read_file(path, int(line), int(line) + 40))
+```{END_CODE}"""
+
 _BENCHMARK_SECTIONS = {
     "mbpp": _MBPP,
+    "swebench": _SWEBENCH,
 }
 
 

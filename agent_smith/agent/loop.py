@@ -18,6 +18,10 @@ MIN_OUTPUT_TOKENS = 64        # below this a reply cannot hold a useful step
 MIN_CALL_SECONDS = 3.0        # below this an LLM call is not worth starting
 DEFAULT_CHARS_PER_TOKEN = 3.0  # conservative guess until the provider reports real usage
 INPUT_ESTIMATE_MARGIN = 1.1   # the estimate of the next prompt is padded by 10 %
+WRAP_UP_STEPS = 2             # wrap-up warning when this many steps are left ...
+WRAP_UP_OUTPUT_TOKENS = 1_000  # ... or this few output tokens
+WRAP_UP_PROMPTS = 3           # ... or input tokens for fewer prompts than this
+WRAP_UP_TIME_SHARE = 0.15     # ... or less than this share of the time limit
 
 Message = Dict[str, str]
 AnswerCheck = Callable[[str], Optional[str]]
@@ -44,6 +48,12 @@ class AgentLoop:
       minus `safety_margin` seconds kept for writing the output.
     KeyboardInterrupt / SystemExit are never swallowed: the partial result is kept
     in `last_output` and the exception is re-raised for the caller to shut down.
+
+    Long tasks (SWE-bench) re-send a growing history on every step, so input tokens
+    grow quadratically. With `keep_full_observations=k` only the last k observations
+    stay whole; older ones are cut to `old_observation_chars` (the model has already
+    acted on them). With `wrap_up_hint` (e.g. "final_answer(get_patch())") the model
+    is told to finish when a limit is close, instead of being cut off without an answer.
     """
 
     def __init__(
@@ -59,6 +69,9 @@ class AgentLoop:
         answer_check: Optional[AnswerCheck] = None,
         stop_sequences: Optional[List[str]] = None,
         max_observation_chars: int = 4_000,
+        keep_full_observations: Optional[int] = None,
+        old_observation_chars: int = 600,
+        wrap_up_hint: Optional[str] = None,
         safety_margin: float = 5.0,
         started_at: Optional[float] = None,
     ) -> None:
@@ -72,6 +85,9 @@ class AgentLoop:
         self.answer_check = answer_check
         self.stop_sequences = list(DEFAULT_STOP if stop_sequences is None else stop_sequences)
         self.max_observation_chars = max_observation_chars
+        self.keep_full_observations = keep_full_observations
+        self.old_observation_chars = old_observation_chars
+        self.wrap_up_hint = wrap_up_hint
         self.safety_margin = safety_margin
         self.started_at = started_at
         self.recorder = MetricsRecorder(task_id, benchmark, system_prompt, started_at=started_at)
@@ -99,6 +115,7 @@ class AgentLoop:
             {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": task_prompt},
         ]
+        observations: List[int] = []  # indexes of the observation messages
         for step in range(1, self.limits.max_iterations + 1):
             problem = self._budget_problem(messages)
             if problem:
@@ -131,6 +148,11 @@ class AgentLoop:
 
             messages.append({"role": "assistant", "content": self._history_text(reply.text)})
             messages.append({"role": "user", "content": f"Observation:\n{observation}"})
+            observations.append(len(messages) - 1)
+            self._compact(messages, observations)
+            wrap_up = self._wrap_up_note(step, messages)
+            if wrap_up:
+                messages[-1]["content"] += f"\n{wrap_up}"
 
         return self.recorder.build(
             False, "", f"Reached the iteration limit ({self.limits.max_iterations}) without final_answer()"
@@ -165,6 +187,43 @@ class AgentLoop:
             return (f"the next prompt (~{needed} tokens) does not fit in the {input_left} input tokens "
                     f"left of {self.limits.max_input_tokens}")
         return None
+
+    def _wrap_up_note(self, step: int, messages: List[Message]) -> Optional[str]:
+        """Tell the model to finish now if the next step may well be its last one."""
+        steps_left = self.limits.max_iterations - step
+        if self.wrap_up_hint is None or steps_left <= 0:
+            return None
+        output_left = self.limits.max_output_tokens - self.recorder.output_tokens
+        input_left = self.limits.max_input_tokens - self.recorder.input_tokens
+        if steps_left <= WRAP_UP_STEPS:
+            reason = f"{steps_left} step(s) left"
+        elif output_left < WRAP_UP_OUTPUT_TOKENS:
+            reason = f"{output_left} output tokens left"
+        elif input_left < WRAP_UP_PROMPTS * self._estimate_tokens(messages):
+            reason = f"{input_left} input tokens left"
+        elif self._time_left() < WRAP_UP_TIME_SHARE * self.limits.timeout_seconds:
+            reason = f"{int(self._time_left())}s left"
+        else:
+            return None
+        return (f"[note] The budget is almost spent ({reason}). Finish now: make the last "
+                f"necessary change and call {self.wrap_up_hint}.")
+
+    # -- history -----------------------------------------------------------
+
+    def _compact(self, messages: List[Message], observations: List[int]) -> None:
+        """Shorten the observation that just left the window of the last k kept whole."""
+        k = self.keep_full_observations
+        if k is None or len(observations) <= k:
+            return
+        message = messages[observations[-k - 1]]
+        body = message["content"][len("Observation:\n"):]
+        limit = self.old_observation_chars
+        if len(body) <= limit:
+            return
+        head = limit * 2 // 3
+        tail = limit - head
+        message["content"] = (f"Observation:\n{body[:head]}\n[... older output shortened, "
+                              f"{len(body) - limit} characters omitted ...]\n{body[-tail:]}")
 
     # -- feedback ----------------------------------------------------------
 

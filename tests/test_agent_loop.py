@@ -185,3 +185,30 @@ def test_metrics_recorder_totals():
     assert (out.iterations, out.total_requests, out.total_input_tokens, out.total_output_tokens) == (2, 5, 30, 7)
     assert out.total_time_seconds == 10.0
     assert json.loads(out.model_dump_json())["error"] == "err"
+
+
+def test_old_observations_are_shortened(sandbox):
+    llm = ScriptedLLM([code("print('a' * 900)"), code("print('b' * 900)"), code("print('c' * 900)"),
+                       code("final_answer('x')")])
+    make_loop(llm, sandbox, keep_full_observations=2, old_observation_chars=300).run("task")
+    last = llm.calls[-1]["messages"]
+    observations = [m["content"] for m in last if m["content"].startswith("Observation:")]
+    assert "older output shortened" in observations[0] and len(observations[0]) < 400
+    assert observations[1].endswith("b" * 900) and observations[2].endswith("c" * 900)
+    assert llm.calls[1]["messages"][3]["content"].endswith("a" * 900)  # shortened only later
+
+
+def test_wrap_up_note_when_steps_run_out(sandbox):
+    limits = ROOMY.model_copy(update={"max_iterations": 4})
+    llm = ScriptedLLM([code("print(1)")] * 4)
+    make_loop(llm, sandbox, limits, wrap_up_hint="final_answer(get_patch())").run("task")
+    notes = ["budget is almost spent" in c["messages"][-1]["content"] for c in llm.calls[1:]]
+    assert notes == [False, True, True]
+    assert "final_answer(get_patch())" in llm.calls[-1]["messages"][-1]["content"]
+
+
+def test_no_wrap_up_note_by_default(sandbox):
+    limits = ROOMY.model_copy(update={"max_iterations": 3})
+    llm = ScriptedLLM([code("print(1)")] * 3)
+    make_loop(llm, sandbox, limits).run("task")
+    assert not any("budget" in c["messages"][-1]["content"] for c in llm.calls)
