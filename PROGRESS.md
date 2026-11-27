@@ -2,25 +2,26 @@
 
 Stage tracker for the project. Legend: ✅ done · 🟡 partial · ⬜ not started
 
-Current state: sandbox, MCP (client + both servers), LLM layer and the whole MBPP agent
-are implemented and covered by tests (89 passing). The MBPP pipeline runs end to end
-against a local fake provider; a run with a real model and the moulinette is still to do.
-Remaining stubs: the SWE-bench agent CLI (Docker plumbing).
+Current state: sandbox, MCP (client + both servers), LLM layer, the MBPP agent and the
+SWE-bench agent are implemented and covered by tests (104 passing). Both pipelines run end
+to end against a local fake provider; the SWE-bench one with a real container (a tiny test
+image), and the tools were checked by hand in the real `sympy__sympy-14711` image. Runs
+with a real model and the moulinette are still to do (no API keys / moulinette locally).
 
 ---
 
 ## Overall stage
 
-**Stages 1–2 of 5 done, stage 3 code-complete.** Next up: validate MBPP with a real model
-(`moulinette_eval validate mbpp`, target 4/5), then the SWE-bench agent (Docker), then the
-benchmark and the write-ups.
+**Stages 1–2 of 5 done, stages 3–4 code-complete.** Next up: validate both agents with a
+real model (`moulinette_eval validate mbpp`, target 4/5; `validate swebench`, target 2/3),
+then the benchmark and the write-ups.
 
 | # | Stage | Status |
 |---|-------|--------|
 | 1 | Skeleton: models, config, limits, package layout | ✅ |
 | 2 | Sandbox + MCP + CLI (`uv run sandbox`) | ✅ |
 | 3 | MBPP agent end-to-end (passes the moulinette) | 🟡 code + tests done, real-model/moulinette run pending |
-| 4 | SWE-bench agent end-to-end (Docker + tools) | ⬜ |
+| 4 | SWE-bench agent end-to-end (Docker + tools) | 🟡 code + tests done, real-model/moulinette run pending |
 | 5 | Model benchmark, README, final polish | ⬜ |
 
 ---
@@ -58,7 +59,7 @@ be swallowed. `final_answer` is not an MCP tool — it always lives in the sandb
 | `mcp_client/manual.py` | manual generated from tool schemas (fed into the system prompt) | ✅ |
 | `mcp_tools_mbpp.py` | MCP server: `run_tests(code, test_list)` (stdio and `--http`) | ✅ |
 | `tests/test_mcp_client.py` | client against the real server over stdio + HTTP, and from inside the sandbox | ✅ |
-| `mcp_tools_swebench.py` | MCP server: the 9 mandatory tools (fs / search / exec), repo path from `TESTBED_PATH`, eval script from `EVAL_SCRIPT_PATH` / `EVAL_SCRIPT` / `/eval.sh` | ✅ |
+| `mcp_tools_swebench.py` | MCP server: the 9 mandatory tools (fs / search / exec), repo path from `TESTBED_PATH`, eval script from `EVAL_SCRIPT_PATH` / `EVAL_SCRIPT` / `/eval.sh`. Docker mode (`SWEBENCH_CONTAINER`): runs on the host, copies itself into the container and executes each call there (`--call`, stdlib only); `run_command` activates the image's conda env; `run_tests` shows only the test section and undoes a half-applied test patch on timeout | ✅ |
 | `tests/test_mcp_swebench.py` | every tool on a throwaway git repo + the server over MCP stdio | ✅ |
 
 The system is tested against an **unknown** MCP server — nothing about tools may be hardcoded.
@@ -68,8 +69,8 @@ The system is tested against an **unknown** MCP server — nothing about tools m
 | Module | What it does | Status |
 |--------|--------------|--------|
 | `extraction/extractor.py` | parse the LLM response: ```python block, XML, Hermes JSON, ReAct → Python calls; every repair is reported back to the LLM | ✅ |
-| `prompts/system.py` | system prompt: role, Thought/Code/Observation slots, MBPP section with a fail→fix example, generated manual (~950 tokens with the task) | ✅ (MBPP; SWE-bench section in stage 4) |
-| `agent/loop.py` | Thought → Code → Observation loop; limits enforced *before* they are hit (iterations, output via `max_tokens`, input via calibrated estimate, time via per-call timeouts); explicit feedback on every failure | ✅ |
+| `prompts/system.py` | system prompt: role, Thought/Code/Observation slots, MBPP section with a fail→fix example, SWE-bench section (locate → reproduce → fix → verify → submit), generated manual | ✅ |
+| `agent/loop.py` | Thought → Code → Observation loop; limits enforced *before* they are hit (iterations, output via `max_tokens`, input via calibrated estimate, time via per-call timeouts); explicit feedback on every failure; optional history compaction (old observations shortened) and a wrap-up warning when a limit is close | ✅ |
 | `agent/metrics.py` | collect `StepMetrics`, build `SolutionOutput` (failed LLM calls still counted in `total_requests`) | ✅ |
 | `tests/test_extractor.py`, `tests/test_agent_loop.py` | every format; loop flow, feedback, limits and metrics with a scripted LLM and the real sandbox | ✅ |
 
@@ -90,10 +91,14 @@ Keys come from the environment only (`OPENROUTER_API_KEY=key1,key2`); a hardcode
 | Module | What it does | Status |
 |--------|--------------|--------|
 | `agent_mbpp/agent.py` | MBPP glue: MCP server → manual → sandbox (`test_list` predefined) → loop; rejects a `final_answer` that is not the required function | ✅ |
+| `agent_smith/runner.py` | shared CLI: arguments, `.env`, SIGTERM → partial output + unwind, atomic `solution.json` | ✅ |
 | `agent_mbpp/__main__.py` | CLI; always writes a valid `solution.json` (bad task, no key, LLM outage, SIGTERM), atomically | ✅ |
 | `tests/test_agent_mbpp.py` | helpers, keys, `.env`, and the CLI end to end against a fake OpenAI-compatible provider (incl. SIGTERM) | ✅ |
-| `agent_swebench/__main__.py` | same, plus image pull, container, guaranteed cleanup on SIGTERM | 🟡 |
-| `pyproject.toml` | `sandbox` script, build backend, `mcp` dependency (HTTP and `.env` are stdlib); docker still to add | 🟡 |
+| `agent_swebench/docker.py` | pull (amd64 on arm hosts), `docker run --rm … sleep <limit+120>`, removal by name in `finally`; the container destroys itself even after SIGKILL | ✅ |
+| `agent_swebench/agent.py` | SWE-bench glue: container → MCP server in Docker mode → manual → sandbox → loop; rejects a non-diff `final_answer`; a run stopped by a limit keeps its patch in `solution` (`success: false`); `--disable-tools` for ablations | ✅ |
+| `agent_swebench/__main__.py` | CLI on the shared runner; container removed on every exit path, SIGTERM included | ✅ |
+| `tests/test_agent_swebench.py` | helpers, prompt, and the CLI end to end in a real container (fix, limit, disabled tools, missing image, SIGTERM — no container left behind); skipped without Docker | ✅ |
+| `pyproject.toml` | `sandbox` script, build backend, `mcp` dependency (HTTP and `.env` are stdlib; Docker via its CLI) | ✅ |
 
 ### Documents and reports
 
