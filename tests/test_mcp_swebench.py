@@ -1,4 +1,5 @@
 """SWE-bench tools against a throwaway git repo (TESTBED_PATH), directly and over MCP stdio."""
+import json
 import os
 import subprocess
 import sys
@@ -145,6 +146,32 @@ def test_run_tests(repo, tmp_path, monkeypatch):
     monkeypatch.delenv("EVAL_SCRIPT_PATH")
     monkeypatch.setenv("EVAL_SCRIPT", "echo PASSED")
     assert tools.run_tests() == "exit_code: 0\nPASSED\n"
+
+
+def test_run_tests_shows_only_the_test_section(repo, monkeypatch):
+    # like SWE-bench scripts: `set -x` is what prints the `: '>>>>> ...'` markers
+    monkeypatch.setenv("EVAL_SCRIPT", "set -uxo pipefail\necho setup noise\n: '>>>>> Start Test Output'\n"
+                                      "echo 1 failed\n: '>>>>> End Test Output'\necho teardown")
+    assert tools.run_tests() == "exit_code: 0\n+ echo 1 failed\n1 failed\n"
+
+
+def test_killed_eval_script_restores_the_test_files(repo, monkeypatch):
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+    monkeypatch.setattr(tools, "TESTS_TIMEOUT", 1)
+    monkeypatch.setenv("EVAL_SCRIPT", f"git checkout {sha} pkg/util.py\necho '# test patch' >> pkg/util.py\n"
+                                      f"sleep 10\ngit checkout {sha} pkg/util.py\n")
+    assert "timed out" in tools.run_tests()
+    assert tools.get_patch() == ""  # the half-applied test patch is gone
+
+
+def test_call_mode_runs_one_tool_from_stdin(repo):
+    request = json.dumps({"tool": "read_file", "arguments": {"filepath": "pkg/core.py", "end_line": 1}})
+    env = {**os.environ, "TESTBED_PATH": str(repo)}
+    out = subprocess.run([sys.executable, SERVER, "--call"], input=request, capture_output=True, text=True, env=env)
+    assert json.loads(out.stdout) == {"result": "1: class Foo:"}
+    bad = json.dumps({"tool": "read_file", "arguments": {"nope": 1}})
+    out = subprocess.run([sys.executable, SERVER, "--call"], input=bad, capture_output=True, text=True, env=env)
+    assert json.loads(out.stdout)["error"].startswith("TypeError")
 
 
 def test_get_patch(repo):

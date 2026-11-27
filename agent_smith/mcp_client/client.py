@@ -6,10 +6,10 @@ import shlex
 import threading
 from concurrent.futures import Future
 from contextlib import AsyncExitStack
-from typing import Any, Callable, Coroutine, Dict, List, TypeVar
+from typing import Any, Callable, Coroutine, Dict, List, Mapping, Optional, TypeVar
 
 from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 T = TypeVar("T")
@@ -28,11 +28,24 @@ class MCPClient:
     life, which the SDK's transports (anyio task groups) require.
     """
 
-    def __init__(self, stdio_command: str | None = None, server_url: str | None = None) -> None:
+    def __init__(
+        self,
+        stdio_command: str | None = None,
+        server_url: str | None = None,
+        *,
+        env: Optional[Mapping[str, str]] = None,
+        call_timeout: float = CALL_TIMEOUT,
+    ) -> None:
+        """`env`: extra variables for a stdio server, on top of the SDK's safe defaults
+        (PATH, HOME, ...); the rest of this process's environment, API keys included,
+        is not passed on. `call_timeout`: seconds one tool call may take by default.
+        """
         if bool(stdio_command) == bool(server_url):
             raise ValueError("Pass exactly one of stdio_command or server_url")
         self._stdio_command = stdio_command
         self._server_url = server_url
+        self._env = dict(env or {})
+        self._call_timeout = call_timeout
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True, name="mcp-client")
         self._stack: AsyncExitStack | None = None
@@ -70,7 +83,8 @@ class MCPClient:
         self._stack = stack
         if self._stdio_command:
             argv = shlex.split(self._stdio_command)
-            params = StdioServerParameters(command=argv[0], args=argv[1:])
+            env = {**get_default_environment(), **self._env} if self._env else None
+            params = StdioServerParameters(command=argv[0], args=argv[1:], env=env)
             read, write = await stack.enter_async_context(stdio_client(params))
         else:
             read, write = await stack.enter_async_context(streamable_http_client(self._server_url))
@@ -134,11 +148,13 @@ class MCPClient:
 
     # -- calls -------------------------------------------------------------
 
-    def call_tool(self, name: str, arguments: Dict[str, Any]) -> str:
-        """Call a tool and return its text. A tool-level error raises RuntimeError."""
+    def call_tool(self, name: str, arguments: Dict[str, Any], timeout: Optional[float] = None) -> str:
+        """Call a tool and return its text. A tool-level error raises RuntimeError,
+        no answer within `timeout` (default: `call_timeout`) raises TimeoutError."""
         if self._session is None:
             raise RuntimeError("MCP client is not connected")
-        result = self._run(self._session.call_tool(name, arguments))
+        result = self._run(self._session.call_tool(name, arguments),
+                           timeout=self._call_timeout if timeout is None else timeout)
         parts = [c.text for c in result.content if getattr(c, "type", None) == "text"]
         text = "\n".join(parts)
         if result.is_error:
@@ -151,15 +167,20 @@ class MCPClient:
         result = self._run(self._session.read_resource(uri))  # type: ignore[arg-type]
         return "\n".join(getattr(c, "text", "") for c in result.contents)
 
-    def as_python_functions(self) -> Dict[str, Callable[..., Any]]:
+    def as_python_functions(
+        self, timeout: Optional[Callable[[], float]] = None
+    ) -> Dict[str, Callable[..., Any]]:
         """Wrap every discovered tool into a plain Python function for the sandbox namespace.
 
         Positional arguments are mapped to the schema's parameter order, so both
         `run_tests(code, tests)` and `run_tests(code=..., test_list=...)` work.
+        `timeout`, if given, is asked before each call for the seconds it may take
+        (the agent passes the time left before its own deadline).
         """
-        return {t["name"]: self._make_function(t) for t in self._tools}
+        return {t["name"]: self._make_function(t, timeout) for t in self._tools}
 
-    def _make_function(self, tool: Dict[str, Any]) -> Callable[..., Any]:
+    def _make_function(self, tool: Dict[str, Any],
+                       timeout: Optional[Callable[[], float]] = None) -> Callable[..., Any]:
         name = tool["name"]
         params = list(tool["input_schema"].get("properties", {}))
 
@@ -171,7 +192,7 @@ class MCPClient:
             if clash:
                 raise TypeError(f"{name}() got multiple values for {', '.join(sorted(clash))}")
             arguments.update(kwargs)
-            return self.call_tool(name, arguments)
+            return self.call_tool(name, arguments, timeout=None if timeout is None else timeout())
 
         call.__name__ = name
         call.__doc__ = tool["description"]
